@@ -165,18 +165,41 @@ def _statistic_id(
 # correction inside the fetch overlap replaces the stored row.
 _STATISTIC_OVERLAP = timedelta(days=2)
 
-def _accumulate_statistics(readings, running_sum: float, reimport_from):
+def _accumulate_statistics(readings, running_sum: float, reimport_from, stored=None):
     """Build statistic points from ``reimport_from`` onward.
 
     ``running_sum`` is the cumulative sum just before the first point that
     will be written. Passing ``None`` for ``reimport_from`` imports every
     reading, which is a series that has no stored history yet. Points before
     ``reimport_from`` stay as they are, so older totals are not added twice.
+
+    ``stored`` rows are recorder points already inside the replay window.
+    A start SmartHub omits is kept, so that hour's energy stays in the
+    running sum. A start SmartHub does send still replaces the stored
+    value, which is how a utility correction updates the total.
     """
+    merged = list(readings or [])
+    if stored:
+        covered = set()
+        for reading in readings or []:
+            start = _as_utc_datetime(reading.get("reading_time")) if isinstance(reading, dict) else None
+            if start is not None:
+                covered.add(start)
+        for row in stored:
+            start = _as_utc_datetime(row.get("start"))
+            if start is None or start in covered:
+                continue
+            if reimport_from is not None and start < reimport_from:
+                continue
+            merged.append({
+                "reading_time": start,
+                "consumption": row.get("state") or 0,
+            })
+
     total = running_sum
     statistics = []
     ordered = sorted(
-        readings or [],
+        merged,
         key=lambda reading: _as_utc_datetime(reading["reading_time"]) or datetime.min.replace(tzinfo=timezone.utc),
     )
     for reading in ordered:
@@ -657,14 +680,18 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
         statistic_id: str,
         readings: list,
         seed_id: str | None = None,
-    ) -> tuple[float, datetime | None]:
-        """Return ``(sum_before_first_rewrite, reimport_from)`` for one series.
+    ) -> tuple[float, datetime | None, list]:
+        """Return ``(sum_before_first_rewrite, reimport_from, stored_rows)``.
 
         Consumption and return are planned separately. A return reading is
         therefore not dropped just because consumption already has that
         timestamp. Inside the overlap, stored rows are rewritten from the
         sum just before the first rewritten reading, so a corrected value
         replaces the old one instead of being added on top of it.
+
+        ``stored_rows`` are recorder points from ``reimport_from`` through the
+        newest stored start. Hours the response omits are kept so the running
+        sum cannot fall just because SmartHub left a gap in the overlap.
         """
         source_id = statistic_id
         last = await self._async_last_record(statistic_id)
@@ -674,11 +701,11 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
                 source_id = seed_id
                 last = seeded
         if last is None:
-            return (0.0, None)
+            return (0.0, None, [])
 
         last_start = _as_utc_datetime(last.get("start"))
         if last_start is None:
-            return (0.0, None)
+            return (0.0, None, [])
         overlap_start = last_start - _STATISTIC_OVERLAP
         candidates = []
         for reading in readings or []:
@@ -687,7 +714,7 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
                 candidates.append(start)
         if not candidates:
             # Nothing in the overlap to append or correct.
-            return (float(last.get("sum") or 0.0), last_start + timedelta(microseconds=1))
+            return (float(last.get("sum") or 0.0), last_start + timedelta(microseconds=1), [])
 
         first = min(candidates)
         earlier = await self._async_statistics_between(
@@ -695,19 +722,39 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
             first - timedelta(days=HISTORICAL_IMPORT_DAYS + _STATISTIC_OVERLAP.days),
             first,
         )
+        # Only replay omitted hours when the baseline already includes the
+        # history before ``first``. A zero baseline has not found that
+        # history, and filling stored states on top of it would replace
+        # their sums with the states alone.
+        keep_omitted = False
         if earlier:
-            return (float(earlier[-1].get("sum") or 0.0), first)
+            baseline = float(earlier[-1].get("sum") or 0.0)
+            keep_omitted = True
+        else:
+            at_first = await self._async_statistics_between(
+                source_id, first, first + timedelta(seconds=1)
+            )
+            if at_first:
+                stored_sum = float(at_first[0].get("sum") or 0.0)
+                stored_state = float(at_first[0].get("state") or 0.0)
+                # No earlier row. The stored sum still includes history that this
+                # point does not repeat, so continue from sum-before-this-point.
+                baseline = stored_sum - stored_state
+                keep_omitted = True
+            elif _is_later(first, last_start):
+                # The next reading landed after the lookback, so the query
+                # never reached the newest stored sum. Continue from it
+                # instead of restarting at zero.
+                baseline = float(last.get("sum") or 0.0)
+            else:
+                baseline = 0.0
 
-        at_first = await self._async_statistics_between(
-            source_id, first, first + timedelta(seconds=1)
-        )
-        if at_first:
-            stored_sum = float(at_first[0].get("sum") or 0.0)
-            stored_state = float(at_first[0].get("state") or 0.0)
-            # No earlier row. The stored sum still includes history that this
-            # point does not repeat, so continue from sum-before-this-point.
-            return (stored_sum - stored_state, first)
-        return (0.0, first)
+        stored = []
+        if keep_omitted and not _is_later(first, last_start):
+            stored = await self._async_statistics_between(
+                source_id, first, last_start + timedelta(seconds=1)
+            )
+        return (baseline, first, stored)
 
     async def _insert_meter_statistics(
         self,
@@ -777,14 +824,18 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
         # cursor: a return point is not skipped because consumption is ahead.
         seed_consumption = legacy_consumption_id if is_legacy else None
         seed_return = legacy_return_id if is_legacy else None
-        consumption_sum, consumption_from = await self._async_reimport_plan(
+        consumption_sum, consumption_from, consumption_stored = await self._async_reimport_plan(
             consumption_statistic_id, usage_points, seed_consumption
         )
-        return_sum, return_from = await self._async_reimport_plan(
+        return_sum, return_from, return_stored = await self._async_reimport_plan(
             return_statistic_id, return_points, seed_return
         )
-        consumption_statistics = _accumulate_statistics(usage_points, consumption_sum, consumption_from)
-        return_statistics = _accumulate_statistics(return_points, return_sum, return_from)
+        consumption_statistics = _accumulate_statistics(
+            usage_points, consumption_sum, consumption_from, consumption_stored
+        )
+        return_statistics = _accumulate_statistics(
+            return_points, return_sum, return_from, return_stored
+        )
 
         if consumption_statistics:
             _LOGGER.info("Adding %s statistics for %s", len(consumption_statistics), consumption_statistic_id)
@@ -796,17 +847,17 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
         if not is_legacy:
             return
 
-        legacy_consumption_sum, legacy_consumption_from = await self._async_reimport_plan(
+        legacy_consumption_sum, legacy_consumption_from, legacy_consumption_stored = await self._async_reimport_plan(
             legacy_consumption_id, usage_points
         )
-        legacy_return_sum, legacy_return_from = await self._async_reimport_plan(
+        legacy_return_sum, legacy_return_from, legacy_return_stored = await self._async_reimport_plan(
             legacy_return_id, legacy_return_points
         )
         legacy_consumption = _accumulate_statistics(
-            usage_points, legacy_consumption_sum, legacy_consumption_from
+            usage_points, legacy_consumption_sum, legacy_consumption_from, legacy_consumption_stored
         )
         legacy_return = _accumulate_statistics(
-            legacy_return_points, legacy_return_sum, legacy_return_from
+            legacy_return_points, legacy_return_sum, legacy_return_from, legacy_return_stored
         )
 
         description = location.description if location.description != "" else meter_name

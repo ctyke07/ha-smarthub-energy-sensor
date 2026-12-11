@@ -8,10 +8,16 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.smarthub import async_setup_entry
 from custom_components.smarthub.api import Aggregation, SmartHubAPI, SmartHubAPIError, SmartHubLocation
-from custom_components.smarthub.const import DOMAIN, ELECTRIC_SERVICE, ENERGY_SENSOR_KEY
+from custom_components.smarthub.const import (
+    DOMAIN,
+    ELECTRIC_SERVICE,
+    ENERGY_SENSOR_KEY,
+    HISTORICAL_IMPORT_DAYS,
+)
 
 from custom_components.smarthub.sensor import (
     SmartHubDataUpdateCoordinator,
+    _STATISTIC_OVERLAP,
     _fill_empty_usage_from_daily,
 )
 from custom_components.smarthub.sensor import async_setup_entry as async_setup_sensor
@@ -1421,6 +1427,294 @@ async def test_reading_after_lookback_gap_continues_from_last_sum(
             assert rows[-1]["state"] == new_state
             assert rows[-1]["sum"] == new_sum
             assert new_sum >= old_sum
+
+
+async def test_late_reading_before_saved_hour_after_long_gap_keeps_prior_sum(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_smarthub_api: AsyncMock,
+) -> None:
+    """A late hour just before the first saved hour after a long gap keeps the old total.
+
+    The stored consumption sum is 120 kWh. After a gap longer than the lookback,
+    one hour of 3 kWh is already saved (sum 123). A 2 kWh reading then arrives
+    for the hour just before that saved hour. Restarting the baseline at zero
+    rewrites the total as 5 kWh. It must become 125 kWh, and no sum may move
+    backward. Return/export uses its own cursor, including on a non-legacy meter.
+    """
+    mock_smarthub_api.get_service_locations.return_value = [_location()]
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    saved = now - timedelta(hours=2)
+    late = saved - timedelta(hours=1)
+    # The prior sum has to sit outside the lookback that starts at the late hour,
+    # or the existing "row before first" path would already keep it.
+    prior = late - timedelta(days=HISTORICAL_IMPORT_DAYS + _STATISTIC_OVERLAP.days + 1)
+    assert late - prior > timedelta(days=HISTORICAL_IMPORT_DAYS + _STATISTIC_OVERLAP.days)
+
+    off_usage = [(prior, 20, 120), (saved, 3, 123)]
+    off_return = [(prior, 4, 40), (saved, 1, 41)]
+    main_usage = [(prior, 20, 120), (saved, 3, 123)]
+    main_return = [(prior, 4, 40), (saved, 1, 41)]
+    seeded = {
+        ("smarthub_energy_sensor", "off_2"): off_usage,
+        ("smarthub_energy_sensor", None): off_usage,
+        ("smarthub_energy_return_sensor", "off_2"): off_return,
+        ("smarthub_energy_return_sensor", None): off_return,
+        ("smarthub_energy_sensor", "main_1"): main_usage,
+        ("smarthub_energy_return_sensor", "main_1"): main_return,
+    }
+    for (kind, fragment), points in seeded.items():
+        for suffix in ("", "_daily"):
+            await _seed_statistic(
+                hass, _series_id(kind, fragment, suffix), _stat_points(points)
+            )
+    await async_wait_recording_done(hass)
+
+    async def _get_energy_data(location=None, aggregation=None, start_datetime=None, **kwargs):
+        return {
+            "meters": [
+                {
+                    "meter_id": "MAIN-1",
+                    "meter_name": "Main",
+                    "USAGE": [_reading(late, 2), _reading(saved, 3)],
+                    "USAGE_RETURN": [_reading(late, 2), _reading(saved, 1)],
+                    "legacy_meter": False,
+                },
+                {
+                    "meter_id": "OFF-2",
+                    "meter_name": "Off Peak",
+                    "USAGE": [_reading(late, 2), _reading(saved, 3)],
+                    "USAGE_RETURN": [_reading(late, 2), _reading(saved, 1)],
+                    "legacy_meter": True,
+                },
+            ]
+        }
+
+    mock_smarthub_api.get_energy_data.side_effect = _get_energy_data
+    coordinator = SmartHubDataUpdateCoordinator(
+        hass, api=mock_smarthub_api, update_interval=timedelta(minutes=720), config_entry=mock_config_entry
+    )
+    await coordinator._async_update_data()
+    await async_wait_recording_done(hass)
+
+    # prior sum, late state, late sum, saved state, saved sum.
+    # Consumption is 120 + 2 + 3 = 125. Return stays on its own totals.
+    expected = {
+        ("smarthub_energy_sensor", "off_2"): (120, 2, 122, 3, 125),
+        ("smarthub_energy_sensor", None): (120, 2, 122, 3, 125),
+        ("smarthub_energy_sensor", "main_1"): (120, 2, 122, 3, 125),
+        ("smarthub_energy_return_sensor", "off_2"): (40, 2, 42, 1, 43),
+        ("smarthub_energy_return_sensor", None): (40, 2, 42, 1, 43),
+        ("smarthub_energy_return_sensor", "main_1"): (40, 2, 42, 1, 43),
+    }
+    ids = {
+        _series_id(kind, fragment, suffix)
+        for kind, fragment in expected
+        for suffix in ("", "_daily")
+    }
+    stats = await _load_statistics(hass, ids)
+    for (kind, fragment), (prior_sum, late_state, late_sum, saved_state, saved_sum) in expected.items():
+        for suffix in ("", "_daily"):
+            statistic_id = _series_id(kind, fragment, suffix)
+            rows = sorted(stats[statistic_id], key=_row_start)
+            assert len(rows) == 3
+            assert _row_near(rows, prior)["sum"] == prior_sum
+            late_row = _row_near(rows, late)
+            saved_row = _row_near(rows, saved)
+            assert late_row["state"] == late_state
+            assert late_row["sum"] == late_sum
+            assert saved_row["state"] == saved_state
+            assert saved_row["sum"] == saved_sum
+            assert rows[-1]["sum"] == saved_sum
+            sums = [row["sum"] for row in rows]
+            for previous, current in zip(sums, sums[1:]):
+                assert current >= previous
+
+
+async def test_late_reading_after_long_gap_keeps_an_omitted_saved_hour(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_smarthub_api: AsyncMock,
+) -> None:
+    """The saved hour stays in the sum when the late response does not repeat it.
+
+    Same 120 kWh gap as the late-reading case. SmartHub sends only the new
+    2 kWh hour. Dropping the stored 3 kWh hour would leave the total at 122
+    or 123 instead of 125.
+    """
+    mock_smarthub_api.get_service_locations.return_value = [_location()]
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    saved = now - timedelta(hours=2)
+    late = saved - timedelta(hours=1)
+    prior = late - timedelta(days=HISTORICAL_IMPORT_DAYS + _STATISTIC_OVERLAP.days + 1)
+    points = [(prior, 20, 120), (saved, 3, 123)]
+    for suffix in ("", "_daily"):
+        await _seed_statistic(
+            hass, _series_id("smarthub_energy_sensor", None, suffix), _stat_points(points)
+        )
+        await _seed_statistic(
+            hass, _series_id("smarthub_energy_sensor", "off_2", suffix), _stat_points(points)
+        )
+    await async_wait_recording_done(hass)
+
+    async def _get_energy_data(location=None, aggregation=None, start_datetime=None, **kwargs):
+        return {
+            "meters": [{
+                "meter_id": "OFF-2",
+                "meter_name": "Off Peak",
+                "USAGE": [_reading(late, 2)],
+                "legacy_meter": True,
+            }]
+        }
+
+    mock_smarthub_api.get_energy_data.side_effect = _get_energy_data
+    coordinator = SmartHubDataUpdateCoordinator(
+        hass, api=mock_smarthub_api, update_interval=timedelta(minutes=720), config_entry=mock_config_entry
+    )
+    await coordinator._async_update_data()
+    await async_wait_recording_done(hass)
+
+    ids = {
+        _series_id("smarthub_energy_sensor", fragment, suffix)
+        for fragment in (None, "off_2")
+        for suffix in ("", "_daily")
+    }
+    stats = await _load_statistics(hass, ids)
+    for statistic_id in ids:
+        rows = sorted(stats[statistic_id], key=_row_start)
+        assert _row_near(rows, prior)["sum"] == 120
+        assert _row_near(rows, late)["state"] == 2
+        assert _row_near(rows, late)["sum"] == 122
+        assert _row_near(rows, saved)["state"] == 3
+        assert _row_near(rows, saved)["sum"] == 125
+        sums = [row["sum"] for row in rows]
+        for previous, current in zip(sums, sums[1:]):
+            assert current >= previous
+
+
+async def test_late_reading_before_series_start_stays_at_zero_baseline(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_smarthub_api: AsyncMock,
+) -> None:
+    """A late hour before the first stored hour does not add that hour's sum twice.
+
+    The series starts at a 3 kWh hour whose sum is 3. The hour just before it
+    arrives late with 2 kWh. The total is 5. Continuing from the stored sum
+    itself would publish 8.
+    """
+    mock_smarthub_api.get_service_locations.return_value = [_location()]
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    saved = now - timedelta(hours=2)
+    late = saved - timedelta(hours=1)
+    points = [(saved, 3, 3)]
+    for suffix in ("", "_daily"):
+        await _seed_statistic(
+            hass, _series_id("smarthub_energy_sensor", None, suffix), _stat_points(points)
+        )
+        await _seed_statistic(
+            hass, _series_id("smarthub_energy_sensor", "off_2", suffix), _stat_points(points)
+        )
+    await async_wait_recording_done(hass)
+
+    async def _get_energy_data(location=None, aggregation=None, start_datetime=None, **kwargs):
+        return {
+            "meters": [{
+                "meter_id": "OFF-2",
+                "meter_name": "Off Peak",
+                "USAGE": [_reading(late, 2), _reading(saved, 3)],
+                "legacy_meter": True,
+            }]
+        }
+
+    mock_smarthub_api.get_energy_data.side_effect = _get_energy_data
+    coordinator = SmartHubDataUpdateCoordinator(
+        hass, api=mock_smarthub_api, update_interval=timedelta(minutes=720), config_entry=mock_config_entry
+    )
+    await coordinator._async_update_data()
+    await async_wait_recording_done(hass)
+
+    ids = {
+        _series_id("smarthub_energy_sensor", fragment, suffix)
+        for fragment in (None, "off_2")
+        for suffix in ("", "_daily")
+    }
+    stats = await _load_statistics(hass, ids)
+    for statistic_id in ids:
+        rows = sorted(stats[statistic_id], key=_row_start)
+        assert len(rows) == 2
+        assert _row_near(rows, late)["state"] == 2
+        assert _row_near(rows, late)["sum"] == 2
+        assert _row_near(rows, saved)["state"] == 3
+        assert _row_near(rows, saved)["sum"] == 5
+        assert rows[-1]["sum"] >= rows[0]["sum"]
+
+
+async def test_late_reading_after_long_gap_uses_sum_before_the_first_saved_hour(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_smarthub_api: AsyncMock,
+) -> None:
+    """The baseline is the sum before the late hour, not the newest hour's sum.
+
+    After the 120 kWh gap, 3 kWh and then 4 kWh are already saved (sums 123
+    and 127). A 2 kWh hour arrives just before the 3 kWh hour. Continuing
+    from the newest sum would publish 132. The total is 120 + 2 + 3 + 4 = 129.
+    """
+    mock_smarthub_api.get_service_locations.return_value = [_location()]
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    newest = now - timedelta(hours=2)
+    saved = newest - timedelta(hours=1)
+    late = saved - timedelta(hours=1)
+    prior = late - timedelta(days=HISTORICAL_IMPORT_DAYS + _STATISTIC_OVERLAP.days + 1)
+    points = [(prior, 20, 120), (saved, 3, 123), (newest, 4, 127)]
+    for suffix in ("", "_daily"):
+        await _seed_statistic(
+            hass, _series_id("smarthub_energy_sensor", None, suffix), _stat_points(points)
+        )
+        await _seed_statistic(
+            hass, _series_id("smarthub_energy_sensor", "off_2", suffix), _stat_points(points)
+        )
+    await async_wait_recording_done(hass)
+
+    async def _get_energy_data(location=None, aggregation=None, start_datetime=None, **kwargs):
+        return {
+            "meters": [{
+                "meter_id": "OFF-2",
+                "meter_name": "Off Peak",
+                "USAGE": [_reading(late, 2), _reading(saved, 3), _reading(newest, 4)],
+                "legacy_meter": True,
+            }]
+        }
+
+    mock_smarthub_api.get_energy_data.side_effect = _get_energy_data
+    coordinator = SmartHubDataUpdateCoordinator(
+        hass, api=mock_smarthub_api, update_interval=timedelta(minutes=720), config_entry=mock_config_entry
+    )
+    await coordinator._async_update_data()
+    await async_wait_recording_done(hass)
+
+    ids = {
+        _series_id("smarthub_energy_sensor", fragment, suffix)
+        for fragment in (None, "off_2")
+        for suffix in ("", "_daily")
+    }
+    stats = await _load_statistics(hass, ids)
+    for statistic_id in ids:
+        rows = sorted(stats[statistic_id], key=_row_start)
+        assert len(rows) == 4
+        assert _row_near(rows, prior)["sum"] == 120
+        assert _row_near(rows, late)["sum"] == 122
+        assert _row_near(rows, saved)["sum"] == 125
+        assert _row_near(rows, newest)["state"] == 4
+        assert _row_near(rows, newest)["sum"] == 129
+        sums = [row["sum"] for row in rows]
+        for previous, current in zip(sums, sums[1:]):
+            assert current >= previous
 
 
 async def async_wait_recording_done(hass) -> None:

@@ -722,10 +722,10 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
             first - timedelta(days=HISTORICAL_IMPORT_DAYS + _STATISTIC_OVERLAP.days),
             first,
         )
-        # Only replay omitted hours when the baseline already includes the
-        # history before ``first``. A zero baseline has not found that
-        # history, and filling stored states on top of it would replace
-        # their sums with the states alone.
+        # Replay omitted hours only when the baseline already includes the
+        # history before ``first``. A zero baseline from a failed lookup has
+        # not found that history, and filling stored states on top of it
+        # would replace their sums with the states alone.
         keep_omitted = False
         if earlier:
             baseline = float(earlier[-1].get("sum") or 0.0)
@@ -747,7 +747,27 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
                 # instead of restarting at zero.
                 baseline = float(last.get("sum") or 0.0)
             else:
-                baseline = 0.0
+                # A late reading falls before the newest stored hour, and the
+                # lookback never reached the sum from before the gap. Nothing
+                # is stored at this start. The next saved hour still carries
+                # the last stored sum before the reading as ``sum - state``.
+                following = await self._async_statistics_between(
+                    source_id, first, last_start + timedelta(seconds=1)
+                )
+                if following:
+                    earliest = min(
+                        following,
+                        key=lambda row: _as_utc_datetime(row.get("start"))
+                        or datetime.max.replace(tzinfo=timezone.utc),
+                    )
+                    baseline = float(earliest.get("sum") or 0.0) - float(
+                        earliest.get("state") or 0.0
+                    )
+                    # That baseline already includes the history before this
+                    # reading, so omitted hours in the replay must stay.
+                    keep_omitted = True
+                else:
+                    baseline = 0.0
 
         stored = []
         if keep_omitted and not _is_later(first, last_start):
